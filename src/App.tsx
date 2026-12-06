@@ -55,7 +55,7 @@ function Deck() {
   const configured = config.repos.length > 0 || !!config.scanRoot;
   const ready = loaded && configured && gitWt?.ok === true;
 
-  const { snapshot, isStale, isLoading, refresh } = useWorktrees(config.autoRefreshMs, ready);
+  const { snapshot, isStale, isLoading, refresh, worktreeRemoved } = useWorktrees(config.autoRefreshMs, ready);
 
   const [filter, setFilter] = useState("");
   const [runningOnly, setRunningOnly] = useState(false);
@@ -202,7 +202,7 @@ function Deck() {
     <WorktreeActions
       worktree={w}
       onMerge={mergeWorktree}
-      onChanged={() => void refresh()}
+      onChanged={() => void worktreeRemoved(w)}
       onOpenTerminal={openTerminal}
       onRunDev={runDev}
     />
