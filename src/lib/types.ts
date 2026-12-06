@@ -46,6 +46,9 @@ export interface Worktree {
   /** Ahead/behind the tracking branch; null when the branch has no upstream. */
   remote: { ahead: number; behind: number } | null;
   head: { shortSha: string; message: string; timestamp: number };
+  /** Last activity reported by Worktrunk; legacy output supplies commit time only.
+   * Optional for older callers; absent/null means unknown, never an epoch date. */
+  lastActivity?: { timestamp: number; source: "worktree" | "commit" } | null;
   /** Dev-server URL worktrunk assigned to this branch. Display only — never computed here. */
   url: string | null;
   /** Whether that URL is currently listening, per worktrunk. */

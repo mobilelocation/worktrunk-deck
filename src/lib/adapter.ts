@@ -82,6 +82,15 @@ export function toWorktree(
   const changes = toChanges(workingTree);
   const devServer = obj(raw.dev_server);
   const url = schema2 ? devServer.url : raw.url;
+  // Do not substitute commit age for unresolved native last activity: changed
+  // files may be newer. Schema 1 has no equivalent, so label its fallback.
+  const activityTimestamp = schema2
+    ? (typeof worktree.modified_at === "string" ? Date.parse(worktree.modified_at) / 1000 : NaN)
+    : (typeof commit.timestamp === "number" ? commit.timestamp : NaN);
+  const lastActivity: Worktree["lastActivity"] = Number.isFinite(activityTimestamp)
+    && activityTimestamp > 0 && Number.isFinite(new Date(activityTimestamp * 1000).getTime())
+    ? { timestamp: activityTimestamp, source: schema2 ? "worktree" : "commit" }
+    : null;
 
   return {
     repo,
@@ -103,6 +112,7 @@ export function toWorktree(
         ? num(typeof commit.committed_at === "string" ? Date.parse(commit.committed_at) / 1000 : 0)
         : num(commit.timestamp),
     },
+    lastActivity,
     url: typeof url === "string" && url.length > 0 ? url : null,
     urlActive: bool(schema2 ? devServer.listening : raw.url_active),
   };

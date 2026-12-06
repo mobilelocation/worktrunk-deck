@@ -24,6 +24,28 @@ function snapshot(...repos: RawRepoResult[]): RawSnapshot {
 }
 
 describe("toRepoResult — native schema 2", () => {
+  it("preserves Worktrunk's last-activity time rather than replacing it with the commit time", () => {
+    const modified_at = "2026-12-06T18:49:39Z";
+    const row = { ...v2.items[0], worktree: { ...v2.items[0]!.worktree, modified_at } };
+    const [w] = toRepoResult({ ...okRepo([row]), listMetadata: v2 }).worktrees;
+    expect(w).toMatchObject({
+      lastActivity: { timestamp: Date.parse(modified_at) / 1000, source: "worktree" },
+    });
+  });
+
+  it("keeps unresolved, missing, and invalid native activity unknown even when a commit exists", () => {
+    for (const modified_at of [null, undefined, "not-a-date", 42]) {
+      const row = { ...v2.items[0], worktree: { ...v2.items[0]!.worktree, modified_at } };
+      const [w] = toRepoResult({ ...okRepo([row]), listMetadata: v2 }).worktrees;
+      expect(w).toMatchObject({ lastActivity: null });
+    }
+  });
+
+  it("labels a legacy commit-only activity fallback explicitly", () => {
+    const [w] = toRepoResult(okRepo(basic)).worktrees;
+    expect(w).toMatchObject({ lastActivity: { timestamp: basic[0]!.commit.timestamp, source: "commit" } });
+  });
+
   it("degrades malformed nested native fields without throwing or inventing paths", () => {
     const raw = { ...okRepo(v2Malformed.items), listMetadata: v2Malformed };
     expect(() => toRepoResult(raw)).not.toThrow();

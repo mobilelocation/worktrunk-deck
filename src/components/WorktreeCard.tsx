@@ -13,6 +13,7 @@ import { GitStatusModal } from "@/components/GitStatusModal";
 import { StatusDot, type DotTone } from "@/components/StatusDot";
 import { Tooltip } from "@/components/ui/tooltip";
 import { useCommits } from "@/hooks/useCommits";
+import { relativeTime } from "@/lib/relativeTime";
 import type { Worktree } from "@/lib/types";
 import { cn } from "@/lib/utils";
 
@@ -67,12 +68,13 @@ export function WorktreeCard({
       <div
         className={cn(
           "grid items-center gap-x-4 gap-y-1",
-          "grid-cols-[minmax(0,1fr)_auto] md:grid-cols-[minmax(12rem,2fr)_5.5rem_5rem_minmax(0,3fr)_auto_auto]",
+          "grid-cols-[minmax(0,1fr)_auto] md:grid-cols-[minmax(12rem,2fr)_5.5rem_5rem_7.5rem_minmax(0,3fr)_auto_auto]",
         )}
       >
         <BranchCell worktree={w} />
         <GitCell worktree={w} onInspect={() => setStatusOpen(true)} />
         <AheadBehindCell worktree={w} />
+        <LastActivityCell worktree={w} />
         <HeadCell worktree={w} />
         <PortCell worktree={w} />
         {/* Actions live inside their own click-stopping wrapper — the menu and any links must
@@ -101,6 +103,34 @@ export function WorktreeCard({
           <GitStatusModal worktree={w} open={statusOpen} onOpenChange={setStatusOpen} />
         </div>
       )}
+    </div>
+  );
+}
+
+/** Uses Worktrunk's activity fact; never probes the filesystem or starts Git. */
+function LastActivityCell({ worktree: w }: { worktree: Worktree }) {
+  const activity = w.lastActivity;
+  const date = activity ? new Date(activity.timestamp * 1000) : null;
+  const valid = activity && Number.isFinite(activity.timestamp)
+    && activity.timestamp > 0 && date && Number.isFinite(date.getTime());
+  if (!valid) {
+    return (
+      <div className="text-muted-foreground text-right md:text-left" title="Last activity unavailable">
+        <div className="text-[10px]">Last activity</div>
+        <span className="text-[12px]" aria-label="Last activity unavailable">—</span>
+      </div>
+    );
+  }
+  const iso = date.toISOString();
+  const commitOnly = activity.source === "commit";
+  const description = commitOnly
+    ? `Last commit: ${iso}. Changed-file activity is unavailable in legacy Worktrunk output.`
+    : `Last activity: ${iso}. Later of the latest commit and changed-file times reported by Worktrunk; not the creation date.`;
+  return (
+    <div className="min-w-0 text-right md:text-left" title={description}>
+      <div className="text-muted-foreground text-[10px]">{commitOnly ? "Commit only" : "Last activity"}</div>
+      <time dateTime={iso} className="block text-[12px]">{relativeTime(activity.timestamp)}</time>
+      <span className="text-muted-foreground block font-mono text-[10px]">{iso.slice(0, 10)} UTC</span>
     </div>
   );
 }
