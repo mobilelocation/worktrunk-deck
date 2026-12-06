@@ -52,6 +52,8 @@ impl Subcommand {
         match self {
             Subcommand::ConfigAliasShow => &["alias", "show"],
             Subcommand::ConfigAliasDryRun => &["alias", "dry-run"],
+            // The UI must report completion, not just a background job being accepted.
+            Subcommand::Remove => &["--foreground"],
             _ => &[],
         }
     }
@@ -578,6 +580,75 @@ fn now_ms() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn remove_waits_for_completion_without_adding_destructive_flags() {
+        for force in [false, true] {
+            let mut args = vec!["feature".to_string()];
+            if force {
+                args.push("--force".to_string());
+            }
+            let argv = build_args(Path::new("/repos/demo"), Subcommand::Remove, &args);
+            let mut expected = vec!["-C", "/repos/demo", "remove", "--foreground", "feature"];
+            if force {
+                expected.push("--force");
+            }
+            assert_eq!(argv, expected);
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn buffered_remove_returns_only_after_foreground_operation_finishes() {
+        use std::os::unix::fs::PermissionsExt;
+        // Own only a newly created test directory; never point the shim at a real repo.
+        struct Scratch(PathBuf);
+        impl Drop for Scratch {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let path = std::env::temp_dir().join(format!(
+            "wtdeck-remove-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir(&path).unwrap();
+        let dir = Scratch(path);
+        let bin = dir.0.join("fake-wt");
+        std::fs::write(
+            &bin,
+            r#"#!/bin/sh
+marker="$2/completed"
+foreground=0
+for arg in "$@"; do
+  if [ "$arg" = --foreground ]; then foreground=1; fi
+done
+complete() {
+  sleep 0.05
+  printf done > "$marker"
+  printf 'complete\n'
+}
+if [ "$foreground" = 1 ]; then
+  complete
+else
+  (complete >/dev/null 2>&1 </dev/null) &
+  printf 'started\n'
+fi
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let result = run(&bin, &dir.0, Subcommand::Remove, &["feature".to_string()])
+            .await
+            .unwrap();
+        assert!(result.ok);
+        assert_eq!(result.stdout, "complete\n");
+        assert!(dir.0.join("completed").is_file());
+    }
 
     #[test]
     fn allowlist_accepts_exactly_the_four_documented_subcommands() {

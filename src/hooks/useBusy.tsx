@@ -16,7 +16,9 @@ interface BusyContextValue {
   /** What is happening, for the label beside the bar. Null when idle. */
   label: string | null;
   /** Runs `fn`, keeping the indicator up until it settles — including on failure. */
-  track: <T>(label: string, fn: () => Promise<T>) => Promise<T>;
+  /** A key coalesces duplicate calls and survives individual card remounts. */
+  track: <T>(label: string, fn: () => Promise<T>, key?: string) => Promise<T>;
+  isRunning: (key: string) => boolean;
 }
 
 const BusyContext = createContext<BusyContextValue | null>(null);
@@ -36,19 +38,30 @@ export function BusyProvider({ children }: { children: ReactNode }) {
   const [held, setHeld] = useState(false);
   const nextId = useRef(0);
 
-  const track = useCallback(async <T,>(label: string, fn: () => Promise<T>): Promise<T> => {
-    const id = nextId.current++;
-    setActive((prev) => [...prev, { id, label }]);
-    setHeld(true);
-    const shownAt = Date.now();
-    try {
-      return await fn();
-    } finally {
-      setActive((prev) => prev.filter((entry) => entry.id !== id));
-      const remaining = MIN_VISIBLE_MS - (Date.now() - shownAt);
-      if (remaining > 0) window.setTimeout(() => setHeld(false), remaining);
-      else setHeld(false);
-    }
+  const keyed = useRef(new Map<string, Promise<unknown>>());
+  const isRunning = useCallback((key: string) => keyed.current.has(key), []);
+
+  const track = useCallback(<T,>(label: string, fn: () => Promise<T>, key?: string): Promise<T> => {
+    const existing = key === undefined ? undefined : keyed.current.get(key);
+    if (existing) return existing as Promise<T>;
+    const promise = (async () => {
+      const id = nextId.current++;
+      setActive((prev) => [...prev, { id, label }]);
+      setHeld(true);
+      const shownAt = Date.now();
+      try {
+        // Register the key before starting the operation, even for same-tick retries.
+        return await Promise.resolve().then(fn);
+      } finally {
+        if (key !== undefined) keyed.current.delete(key);
+        setActive((prev) => prev.filter((entry) => entry.id !== id));
+        const remaining = MIN_VISIBLE_MS - (Date.now() - shownAt);
+        if (remaining > 0) window.setTimeout(() => setHeld(false), remaining);
+        else setHeld(false);
+      }
+    })();
+    if (key !== undefined) keyed.current.set(key, promise);
+    return promise;
   }, []);
 
   const value = useMemo<BusyContextValue>(
@@ -58,8 +71,9 @@ export function BusyProvider({ children }: { children: ReactNode }) {
       busy: active.length > 0 || held,
       label: active.at(-1)?.label ?? null,
       track,
+      isRunning,
     }),
-    [active, held, track],
+    [active, held, track, isRunning],
   );
 
   return <BusyContext.Provider value={value}>{children}</BusyContext.Provider>;

@@ -1,0 +1,113 @@
+// @vitest-environment jsdom
+import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { BusyProvider } from "@/hooks/useBusy";
+import { toRepoResult } from "@/lib/adapter";
+import type { CliResult } from "@/lib/types";
+import v2 from "../../test/fixtures/list.v2.json";
+import { BusyBar } from "./BusyBar";
+import { WorktreeActions } from "./WorktreeActions";
+
+const mocks = vi.hoisted(() => ({ remove: vi.fn(), success: vi.fn(), error: vi.fn(), confirm: true }));
+vi.mock("@/lib/ipc", () => ({ removeWorktree: mocks.remove }));
+vi.mock("sonner", () => ({ toast: { success: mocks.success, error: mocks.error } }));
+vi.mock("@/hooks/useConfig", () => ({ useConfig: () => ({ config: { confirmDestructive: mocks.confirm } }) }));
+vi.mock("@/hooks/useHostPlatform", () => ({ useHostPlatform: () => "macos", fileManagerLabel: () => "Finder" }));
+const worktree = toRepoResult({ repo: "demo-app", repoPath: "/repos/demo-app", load: "ok", worktrees: v2.items, listMetadata: v2 }).worktrees[1]!;
+const changed = vi.fn();
+const merged = vi.fn();
+function tree(show = true) {
+  return <BusyProvider><BusyBar />{show && <WorktreeActions worktree={worktree} onChanged={changed} onMerge={merged} />}</BusyProvider>;
+}
+function deferred() {
+  let resolve!: (result: CliResult) => void;
+  let reject!: (error: Error) => void;
+  const promise = new Promise<CliResult>((yes, no) => { resolve = yes; reject = no; });
+  return { promise, resolve, reject };
+}
+async function startRemove(user: ReturnType<typeof userEvent.setup>) {
+  fireEvent.keyDown(screen.getByRole("button", { name: `Actions for ${worktree.branch}` }), { key: "Enter" });
+  await user.click(await screen.findByRole("menuitem", { name: "Remove worktree" }));
+  if (mocks.confirm) {
+    expect(mocks.remove).not.toHaveBeenCalled();
+    await user.click(screen.getByRole("button", { name: "Remove" }));
+  }
+  await waitFor(() => expect(mocks.remove).toHaveBeenCalledTimes(1));
+}
+beforeEach(() => { vi.clearAllMocks(); mocks.confirm = true; });
+afterEach(cleanup);
+
+describe("worktree removal feedback", () => {
+  it.each([true, false])("shows persistent progress and disables retry (confirmation %s)", async (confirm) => {
+    mocks.confirm = confirm;
+    const pending = deferred();
+    mocks.remove.mockReturnValue(pending.promise);
+    render(tree());
+    const user = userEvent.setup();
+    await startRemove(user);
+    const button = screen.getByRole("button", { name: `Removing ${worktree.branch}` });
+    expect((button as HTMLButtonElement).disabled).toBe(true);
+    expect(screen.getByText("Removing…")).toBeTruthy();
+    expect(screen.getByText(`Removing ${worktree.branch}…`)).toBeTruthy();
+    expect(changed).not.toHaveBeenCalled();
+    expect(mocks.success).not.toHaveBeenCalled();
+    await user.click(button);
+    expect(mocks.remove).toHaveBeenCalledTimes(1);
+    await act(async () => pending.resolve({ ok: true, stdout: "", stderr: "" }));
+    expect(mocks.success).toHaveBeenCalledWith(`Removed ${worktree.branch}`);
+    expect(changed).toHaveBeenCalledTimes(1);
+    expect((screen.getByRole("button", { name: `Actions for ${worktree.branch}` }) as HTMLButtonElement).disabled).toBe(false);
+  });
+
+  it("keeps a removal locked across a card unmount and remount", async () => {
+    const pending = deferred();
+    mocks.remove.mockReturnValue(pending.promise);
+    const view = render(tree());
+    const user = userEvent.setup();
+    await startRemove(user);
+    view.rerender(tree(false));
+    expect(screen.getByText(`Removing ${worktree.branch}…`)).toBeTruthy();
+    view.rerender(tree());
+    const button = screen.getByRole("button", { name: `Removing ${worktree.branch}` });
+    expect((button as HTMLButtonElement).disabled).toBe(true);
+    await user.click(button);
+    expect(mocks.remove).toHaveBeenCalledTimes(1);
+    await act(async () => pending.resolve({ ok: true, stdout: "", stderr: "" }));
+    expect(changed).toHaveBeenCalledTimes(1);
+  });
+
+  it("shows refusal verbatim and requires a separate explicit force retry", async () => {
+    const pending = deferred();
+    mocks.remove.mockReturnValueOnce(pending.promise);
+    render(tree());
+    const user = userEvent.setup();
+    await startRemove(user);
+    await act(async () => pending.resolve({ ok: false, stdout: "", stderr: "Uncommitted changes would be lost" }));
+    expect(screen.getByText("Uncommitted changes would be lost")).toBeTruthy();
+    expect(mocks.remove).toHaveBeenCalledTimes(1);
+    expect(changed).not.toHaveBeenCalled();
+    expect(mocks.success).not.toHaveBeenCalled();
+    const force = deferred();
+    mocks.remove.mockReturnValueOnce(force.promise);
+    await user.click(screen.getByRole("button", { name: "Force remove" }));
+    await waitFor(() => expect(mocks.remove).toHaveBeenCalledTimes(2));
+    expect(mocks.remove).toHaveBeenLastCalledWith(worktree.repoPath, worktree.branch, true);
+    expect(screen.getByText(`Removing ${worktree.branch}…`)).toBeTruthy();
+    await act(async () => force.resolve({ ok: false, stdout: "", stderr: "Permission denied" }));
+    expect(mocks.error).toHaveBeenCalledWith(`Force-remove failed for ${worktree.branch}`, { description: "Permission denied" });
+    expect(changed).not.toHaveBeenCalled();
+    expect((screen.getByRole("button", { name: `Actions for ${worktree.branch}` }) as HTMLButtonElement).disabled).toBe(false);
+  });
+
+  it("reports IPC errors and releases the removal lock", async () => {
+    const pending = deferred();
+    mocks.remove.mockReturnValue(pending.promise);
+    render(tree());
+    await startRemove(userEvent.setup());
+    await act(async () => pending.reject(new Error("IPC disconnected")));
+    expect(mocks.error).toHaveBeenCalledWith(`Remove failed for ${worktree.branch}`, { description: "IPC disconnected" });
+    expect(changed).not.toHaveBeenCalled();
+    expect((screen.getByRole("button", { name: `Actions for ${worktree.branch}` }) as HTMLButtonElement).disabled).toBe(false);
+  });
+});

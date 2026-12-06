@@ -13,6 +13,7 @@ import {
   FolderOpen,
   FolderSymlink,
   GitMerge,
+  LoaderCircle,
   Play,
   Terminal as TerminalIcon,
   Trash2,
@@ -38,6 +39,7 @@ import {
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
 import { useConfig } from "@/hooks/useConfig";
+import { useBusy } from "@/hooks/useBusy";
 import { fileManagerLabel, useHostPlatform } from "@/hooks/useHostPlatform";
 import * as ipc from "@/lib/ipc";
 import type { Worktree } from "@/lib/types";
@@ -58,10 +60,14 @@ export function WorktreeActions({
 }) {
   const { config } = useConfig();
   const platform = useHostPlatform();
+  const [menuOpen, setMenuOpen] = useState(false);
   const [confirmKind, setConfirmKind] = useState<"merge" | "remove" | null>(null);
   // Populated once worktrunk has refused a plain remove; drives the force-escalation dialog.
   const [removeRefusal, setRemoveRefusal] = useState<string | null>(null);
-  const [busy, setBusy] = useState(false);
+  const { track, isRunning } = useBusy();
+  // App-level tracking survives filtering/remounting this card while removal is pending.
+  const removalKey = JSON.stringify(["remove", worktree.repoPath, worktree.branch]);
+  const busy = isRunning(removalKey);
 
   const w = worktree;
 
@@ -74,6 +80,7 @@ export function WorktreeActions({
   }
 
   function requestRemove() {
+    if (isRunning(removalKey)) return;
     setRemoveRefusal(null);
     if (config.confirmDestructive) {
       setConfirmKind("remove");
@@ -90,10 +97,15 @@ export function WorktreeActions({
   }
 
   async function doRemove(force: boolean) {
+    if (isRunning(removalKey)) return;
+    setMenuOpen(false);
     setConfirmKind(null);
-    setBusy(true);
     try {
-      const result = await ipc.removeWorktree(w.repoPath, w.branch, force);
+      const result = await track(
+        `Removing ${w.branch}…`,
+        () => ipc.removeWorktree(w.repoPath, w.branch, force),
+        removalKey,
+      );
       if (result.ok) {
         setRemoveRefusal(null);
         toast.success(`Removed ${w.branch}`);
@@ -109,8 +121,6 @@ export function WorktreeActions({
       toast.error(`Remove failed for ${w.branch}`, {
         description: e instanceof Error ? e.message : String(e),
       });
-    } finally {
-      setBusy(false);
     }
   }
 
@@ -125,12 +135,15 @@ export function WorktreeActions({
 
   return (
     <>
-      <DropdownMenu>
+      <DropdownMenu open={menuOpen && !busy} onOpenChange={(open) => {
+        if (!isRunning(removalKey)) setMenuOpen(open);
+      }}>
         <DropdownMenuTrigger asChild>
-          <Button variant="ghost" size="icon-sm" aria-label={`Actions for ${w.branch}`}>
-            <span aria-hidden className="text-base leading-none">
-              ⋯
-            </span>
+          <Button variant="ghost" size="icon-sm" disabled={busy}
+            aria-label={busy ? `Removing ${w.branch}` : `Actions for ${w.branch}`} aria-busy={busy}>
+            {busy ? <LoaderCircle className="animate-spin" aria-hidden /> : (
+              <span aria-hidden className="text-base leading-none">⋯</span>
+            )}
           </Button>
         </DropdownMenuTrigger>
         <DropdownMenuContent>
@@ -171,6 +184,7 @@ export function WorktreeActions({
           </DropdownMenuItem>
         </DropdownMenuContent>
       </DropdownMenu>
+      {busy && <span role="status" aria-live="polite" className="text-muted-foreground text-[11px]">Removing…</span>}
 
       <AlertDialog open={confirmKind === "merge"} onOpenChange={(o) => !o && setConfirmKind(null)}>
         <AlertDialogContent>
@@ -201,7 +215,7 @@ export function WorktreeActions({
           </AlertDialogDescription>
           <AlertDialogFooter>
             <AlertDialogCancel>Cancel</AlertDialogCancel>
-            <AlertDialogAction onClick={() => void doRemove(false)}>Remove</AlertDialogAction>
+            <AlertDialogAction disabled={busy} onClick={() => void doRemove(false)}>Remove</AlertDialogAction>
           </AlertDialogFooter>
         </AlertDialogContent>
       </AlertDialog>
@@ -225,7 +239,7 @@ export function WorktreeActions({
           </AlertDialogDescription>
           <AlertDialogFooter>
             <AlertDialogCancel>Cancel</AlertDialogCancel>
-            <AlertDialogAction onClick={() => void doRemove(true)}>
+            <AlertDialogAction disabled={busy} onClick={() => void doRemove(true)}>
               Force remove
             </AlertDialogAction>
           </AlertDialogFooter>
