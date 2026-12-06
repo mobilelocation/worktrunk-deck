@@ -9,8 +9,8 @@ import v2 from "../../test/fixtures/list.v2.json";
 import { BusyBar } from "./BusyBar";
 import { WorktreeActions } from "./WorktreeActions";
 
-const mocks = vi.hoisted(() => ({ remove: vi.fn(), success: vi.fn(), error: vi.fn(), confirm: true }));
-vi.mock("@/lib/ipc", () => ({ removeWorktree: mocks.remove }));
+const mocks = vi.hoisted(() => ({ remove: vi.fn(), openEditor: vi.fn(), success: vi.fn(), error: vi.fn(), confirm: true }));
+vi.mock("@/lib/ipc", () => ({ removeWorktree: mocks.remove, openInEditor: mocks.openEditor }));
 vi.mock("sonner", () => ({ toast: { success: mocks.success, error: mocks.error } }));
 vi.mock("@/hooks/useConfig", () => ({ useConfig: () => ({ config: { confirmDestructive: mocks.confirm } }) }));
 vi.mock("@/hooks/useHostPlatform", () => ({ useHostPlatform: () => "macos", fileManagerLabel: () => "Finder" }));
@@ -35,8 +35,62 @@ async function startRemove(user: ReturnType<typeof userEvent.setup>) {
   }
   await waitFor(() => expect(mocks.remove).toHaveBeenCalledTimes(1));
 }
-beforeEach(() => { vi.clearAllMocks(); mocks.confirm = true; });
+beforeEach(() => { vi.resetAllMocks(); mocks.confirm = true; });
 afterEach(cleanup);
+
+describe("open in editor feedback", () => {
+  it("shows the launch error instead of silently discarding it", async () => {
+    const failure = Promise.reject(new Error("Editor launcher failed"));
+    // Avoid an unhandled test-runner rejection; the UI still has to report the failure.
+    void failure.catch(() => {});
+    mocks.openEditor.mockReturnValue(failure);
+    render(tree());
+    const user = userEvent.setup();
+    fireEvent.keyDown(screen.getByRole("button", { name: `Actions for ${worktree.branch}` }), { key: "Enter" });
+    await user.click(await screen.findByRole("menuitem", { name: "Open in editor" }));
+    await waitFor(() => expect(mocks.error).toHaveBeenCalledWith(`Could not open editor for ${worktree.branch}`, { description: "Editor launcher failed" }));
+    expect(mocks.openEditor).toHaveBeenCalledWith(worktree.path);
+    expect(mocks.success).not.toHaveBeenCalled();
+    expect(changed).not.toHaveBeenCalled();
+  });
+
+  it("shows launch progress, blocks a duplicate request, and acknowledges successful dispatch", async () => {
+    let finish!: () => void;
+    mocks.openEditor.mockReturnValue(new Promise<void>((yes) => { finish = yes; }));
+    render(tree());
+    const user = userEvent.setup();
+    const openMenu = () => fireEvent.keyDown(screen.getByRole("button", { name: `Actions for ${worktree.branch}` }), { key: "Enter" });
+    openMenu();
+    await user.click(await screen.findByRole("menuitem", { name: "Open in editor" }));
+    expect(screen.getByText(`Opening editor for ${worktree.branch}…`)).toBeTruthy();
+    expect(mocks.success).not.toHaveBeenCalled();
+    openMenu();
+    const opening = await screen.findByRole("menuitem", { name: "Opening editor…" });
+    expect(opening.hasAttribute("data-disabled")).toBe(true);
+    await user.click(opening);
+    expect(mocks.openEditor).toHaveBeenCalledTimes(1);
+    await act(async () => { finish(); });
+    expect(mocks.success).toHaveBeenCalledWith(`Sent ${worktree.branch} to your editor`);
+    expect(mocks.error).not.toHaveBeenCalled();
+    expect(screen.getByRole("menuitem", { name: "Open in editor" }).hasAttribute("data-disabled")).toBe(false);
+    expect(changed).not.toHaveBeenCalled();
+  });
+
+  it("reports native string errors and permits a successful retry", async () => {
+    mocks.openEditor.mockRejectedValueOnce("No supported editor found").mockResolvedValueOnce(undefined);
+    render(tree());
+    const user = userEvent.setup();
+    const openMenu = () => fireEvent.keyDown(screen.getByRole("button", { name: `Actions for ${worktree.branch}` }), { key: "Enter" });
+    openMenu();
+    await user.click(await screen.findByRole("menuitem", { name: "Open in editor" }));
+    await waitFor(() => expect(mocks.error).toHaveBeenCalledWith(`Could not open editor for ${worktree.branch}`, { description: "No supported editor found" }));
+    openMenu();
+    await user.click(await screen.findByRole("menuitem", { name: "Open in editor" }));
+    await waitFor(() => expect(mocks.success).toHaveBeenCalledWith(`Sent ${worktree.branch} to your editor`));
+    expect(mocks.openEditor).toHaveBeenCalledTimes(2);
+    expect(changed).not.toHaveBeenCalled();
+  });
+});
 
 describe("worktree removal feedback", () => {
   it.each([true, false])("shows persistent progress and disables retry (confirmation %s)", async (confirm) => {

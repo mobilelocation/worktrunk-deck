@@ -2,13 +2,12 @@
 //!
 //! Some people want their own terminal — their profile, their font, their tmux. Which terminals
 //! exist and how each is launched lives in [`crate::terminals`]; what remains here is the
-//! editor, file-manager and URL openers, which are one command per platform and need no
-//! catalogue.
+//! editor, file-manager and URL openers. Editor discovery is limited to Cursor and VS Code
+//! (including Insiders); file-manager and URL launching belongs to the opener plugin.
 
 use std::path::Path;
 
 use crate::error::{DeckError, DeckResult};
-use crate::process::command;
 
 /// Opens the OS terminal in `worktree_path`, running `dev_command` if one is configured.
 ///
@@ -43,33 +42,192 @@ pub fn join_command(argv: &[String]) -> String {
         .join(" ")
 }
 
-/// Opens a folder in the user's editor: Cursor, then VS Code, then the OS file manager
-/// (plan §5). Editors are launched detached — we do not wait for them.
-pub fn open_in_editor(path: &str) -> DeckResult<()> {
-    let dir = Path::new(path);
-    if !dir.exists() {
-        return Err(DeckError::Io(format!("{path} no longer exists")));
-    }
-
-    for editor in editor_candidates() {
-        if command(&editor).arg(path).spawn().is_ok() {
-            return Ok(());
-        }
-    }
-    spawn_file_manager(path)
+/// Opens a folder in Cursor or VS Code. Discovery runs off the UI thread.
+pub async fn open_in_editor(path: &str) -> DeckResult<()> {
+    open_in_editor_with(
+        path.to_owned(),
+        editor_candidates,
+        |editor, path| async move {
+            launch_editor(&editor, &path, std::time::Duration::from_secs(10)).await
+        },
+    )
+    .await
 }
 
-fn editor_candidates() -> Vec<String> {
-    let exe = |name: &str| {
-        if cfg!(windows) {
-            // The `code`/`cursor` entries on Windows are .cmd shims, which CreateProcess will
-            // not run directly.
-            format!("{name}.cmd")
-        } else {
-            name.to_string()
+async fn open_in_editor_with<F, Fut>(
+    path: String,
+    discover: impl FnOnce() -> Vec<std::path::PathBuf> + Send + 'static,
+    mut launch: F,
+) -> DeckResult<()>
+where
+    F: FnMut(std::path::PathBuf, std::path::PathBuf) -> Fut,
+    Fut: std::future::Future<Output = DeckResult<()>>,
+{
+    let input = path.clone();
+    let editors = tokio::task::spawn_blocking(move || {
+        if !Path::new(&input).is_dir() {
+            return Err(DeckError::Io(format!(
+                "{input} is not a directory or no longer exists"
+            )));
         }
+        Ok(discover())
+    })
+    .await
+    .map_err(|e| DeckError::Io(format!("editor discovery failed: {e}")))??;
+    if let Some(editor) = editors.into_iter().next() {
+        // Once selected, report that editor's failure rather than silently opening another app.
+        return launch(editor, path.into()).await;
+    }
+    Err(DeckError::Io("No supported editor could be launched. Install Cursor or VS Code, or use Open in file manager.".into()))
+}
+
+async fn launch_editor(editor: &Path, path: &Path, timeout: std::time::Duration) -> DeckResult<()> {
+    use tokio::io::AsyncReadExt;
+    let mut child = crate::process::async_command(editor)
+        .arg("--")
+        .arg(path)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .map_err(|e| DeckError::Io(format!("Could not launch {}: {e}", editor.display())))?;
+    let mut stderr = child.stderr.take().expect("piped stderr");
+    let mut retained = Vec::new();
+    let status = {
+        // Drain while the dispatcher runs, but retain only a small diagnostic prefix.
+        let capture = async {
+            let mut buffer = [0; 1024];
+            loop {
+                let n = stderr.read(&mut buffer).await?;
+                if n == 0 {
+                    break;
+                }
+                let keep = n.min(8192usize.saturating_sub(retained.len()));
+                retained.extend_from_slice(&buffer[..keep]);
+            }
+            Ok::<_, std::io::Error>(())
+        };
+        tokio::pin!(capture);
+        let mut capture_done = false;
+        // CLIs dispatch and exit. Neither --wait nor inherited GUI pipes may hold this open.
+        let status = tokio::time::timeout(timeout, async {
+            tokio::select! {
+                status = child.wait() => status,
+                result = &mut capture => {
+                    result?;
+                    capture_done = true;
+                    child.wait().await
+                }
+            }
+        })
+        .await;
+        let status = match status {
+            Ok(result) => result.map_err(|e| {
+                DeckError::Io(format!(
+                    "Could not confirm {} launch: {e}",
+                    editor.display()
+                ))
+            })?,
+            Err(_) => {
+                let cleanup = match child.start_kill() {
+                    Ok(()) => {
+                        match tokio::time::timeout(std::time::Duration::from_secs(1), child.wait())
+                            .await
+                        {
+                            Ok(Ok(_)) => String::new(),
+                            Ok(Err(e)) => format!(" Dispatcher cleanup failed: {e}."),
+                            Err(_) => " Dispatcher cleanup timed out.".to_owned(),
+                        }
+                    }
+                    Err(e) => format!(" Dispatcher cleanup failed: {e}."),
+                };
+                return Err(DeckError::Io(format!(
+                    "{} timed out; the editor may have opened. Check it before retrying.{}",
+                    editor.display(),
+                    cleanup
+                )));
+            }
+        };
+        if !capture_done {
+            // A detached GUI can inherit stderr. Collect its dispatcher's tail briefly only.
+            let _ = tokio::time::timeout(std::time::Duration::from_millis(100), &mut capture).await;
+        }
+        status
     };
-    vec![exe("cursor"), exe("code")]
+    if status.success() {
+        return Ok(());
+    }
+    Err(DeckError::Io(format!(
+        "{} failed ({status}): {}",
+        editor.display(),
+        String::from_utf8_lossy(&retained).trim()
+    )))
+}
+
+fn editor_candidates() -> Vec<std::path::PathBuf> {
+    #[cfg_attr(not(target_os = "macos"), allow(unused_mut))]
+    let mut roots = Vec::new();
+    #[cfg(target_os = "macos")]
+    {
+        roots.push("/Applications".into());
+        if let Some(home) = std::env::var_os("HOME") {
+            roots.push(std::path::PathBuf::from(home).join("Applications"));
+        }
+    }
+    discover_editors(cfg!(windows), &roots, crate::process::which)
+}
+
+fn discover_editors(
+    windows: bool,
+    application_roots: &[std::path::PathBuf],
+    mut which: impl FnMut(&str) -> Option<std::path::PathBuf>,
+) -> Vec<std::path::PathBuf> {
+    let mut candidates: Vec<_> = ["cursor", "code", "code-insiders"]
+        .iter()
+        .filter_map(|name| {
+            let exe = if windows {
+                format!("{name}.cmd")
+            } else {
+                name.to_string()
+            };
+            which(&exe)
+        })
+        .collect();
+    for (bundle, bin) in [
+        ("Cursor.app", "cursor"),
+        ("Visual Studio Code.app", "code"),
+        ("Visual Studio Code - Insiders.app", "code"),
+    ] {
+        for root in application_roots {
+            let path = root
+                .join(bundle)
+                .join("Contents/Resources/app/bin")
+                .join(bin);
+            if is_editor_executable(&path) {
+                candidates.push(path);
+            }
+        }
+    }
+    candidates
+}
+
+fn is_editor_executable(path: &Path) -> bool {
+    let Ok(metadata) = path.metadata() else {
+        return false;
+    };
+    if !metadata.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        metadata.permissions().mode() & 0o111 != 0
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
 }
 
 /// Reveals a directory in the OS file manager — Explorer, Finder, or the XDG default.
@@ -125,6 +283,309 @@ pub fn open_url(url: &str) -> DeckResult<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    struct Fixture(std::path::PathBuf);
+
+    impl Fixture {
+        fn new() -> Self {
+            use std::sync::atomic::{AtomicUsize, Ordering};
+            static NEXT: AtomicUsize = AtomicUsize::new(0);
+            let root = std::env::temp_dir().join(format!(
+                "deck-editor-{}-{}",
+                std::process::id(),
+                NEXT.fetch_add(1, Ordering::Relaxed)
+            ));
+            std::fs::create_dir(&root).unwrap();
+            Self(root)
+        }
+
+        fn executable(&self, relative: &str, script: &str) -> std::path::PathBuf {
+            let path = self.0.join(relative);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, script).unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
+            }
+            path
+        }
+    }
+
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            std::fs::remove_dir_all(&self.0).unwrap();
+        }
+    }
+
+    #[test]
+    fn discovers_insiders_bundle_without_path_cli() {
+        let fixture = Fixture::new();
+        let bin = fixture.executable(
+            "Applications/Visual Studio Code - Insiders.app/Contents/Resources/app/bin/code",
+            "#!/bin/sh\nexit 0\n",
+        );
+        assert_eq!(
+            discover_editors(false, &[fixture.0.join("Applications")], |_| None),
+            vec![bin]
+        );
+    }
+
+    #[tokio::test]
+    async fn missing_editor_returns_actionable_error_not_file_manager() {
+        let fixture = Fixture::new();
+        let result = open_in_editor_with(
+            fixture.0.to_string_lossy().into_owned(),
+            Vec::new,
+            |_, _| async { panic!("no editor should launch") },
+        )
+        .await;
+        assert!(
+            result.is_err(),
+            "missing editor must not report file-manager success"
+        );
+        assert!(result
+            .unwrap_err()
+            .to_string()
+            .contains("Open in file manager"));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn dispatcher_nonzero_exit_is_not_launch_success() {
+        let fixture = Fixture::new();
+        let bin = fixture.executable(
+            "reject-editor",
+            "#!/bin/sh\nprintf 'dispatcher rejected folder' >&2\nexit 23\n",
+        );
+        let error = launch_editor(&bin, &fixture.0, std::time::Duration::from_secs(1))
+            .await
+            .expect_err("spawn is not acknowledgment")
+            .to_string();
+        assert!(error.contains("23"), "{error}");
+        assert!(error.contains("dispatcher rejected folder"), "{error}");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn dispatcher_timeout_is_bounded_and_unconfirmed() {
+        let fixture = Fixture::new();
+        let bin = fixture.executable("hung-editor", "#!/bin/sh\nwhile :; do :; done\n");
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            launch_editor(&bin, &fixture.0, std::time::Duration::from_millis(40)),
+        )
+        .await;
+        let error = result
+            .expect("dispatcher must enforce its own deadline")
+            .expect_err("timeout is not acknowledgment")
+            .to_string();
+        assert!(error.contains("timed out"), "{error}");
+        assert!(error.contains("may have opened"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn failed_dispatch_is_preserved_without_launching_another_editor() {
+        let fixture = Fixture::new();
+        for message in [
+            "dispatcher failed (23): refused",
+            "dispatcher timed out; may have opened",
+        ] {
+            let mut calls = 0;
+            let result = open_in_editor_with(
+                fixture.0.to_string_lossy().into_owned(),
+                || vec!["first-editor".into(), "second-editor".into()],
+                |_, _| {
+                    calls += 1;
+                    std::future::ready(Err(DeckError::Io(message.into())))
+                },
+            )
+            .await;
+            assert_eq!(
+                calls, 1,
+                "failed or ambiguous dispatch must not launch another app"
+            );
+            assert_eq!(result.unwrap_err().to_string(), message);
+        }
+    }
+
+    #[tokio::test]
+    async fn editor_rejects_file_before_discovery_or_launch() {
+        let fixture = Fixture::new();
+        let file = fixture.executable("not-a-directory", "fixture only");
+        let mut calls = 0;
+        let result = open_in_editor_with(
+            file.to_string_lossy().into_owned(),
+            || panic!("invalid directory must not discover"),
+            |_, _| {
+                calls += 1;
+                std::future::ready(Ok(()))
+            },
+        )
+        .await;
+        assert!(result.unwrap_err().to_string().contains("not a directory"));
+        assert_eq!(calls, 0);
+    }
+
+    #[test]
+    fn cli_candidates_include_insiders_and_windows_cmd_shims() {
+        for windows in [false, true] {
+            let mut requested = Vec::new();
+            let found = discover_editors(windows, &[], |name| {
+                requested.push(name.to_owned());
+                Some(name.into())
+            });
+            let expected: Vec<String> = ["cursor", "code", "code-insiders"]
+                .iter()
+                .map(|name| {
+                    if windows {
+                        format!("{name}.cmd")
+                    } else {
+                        name.to_string()
+                    }
+                })
+                .collect();
+            assert_eq!(requested, expected);
+            assert_eq!(
+                found,
+                expected
+                    .iter()
+                    .map(std::path::PathBuf::from)
+                    .collect::<Vec<_>>()
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn nonexecutable_bundle_dispatcher_is_not_discovered() {
+        use std::os::unix::fs::PermissionsExt;
+        let fixture = Fixture::new();
+        let bin = fixture.executable(
+            "Applications/Cursor.app/Contents/Resources/app/bin/cursor",
+            "fixture only",
+        );
+        std::fs::set_permissions(bin, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(discover_editors(false, &[fixture.0.join("Applications")], |_| None).is_empty());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn dispatcher_receives_literal_directory_after_option_separator() {
+        let fixture = Fixture::new();
+        let dir = fixture.0.join("--folder 空格 & $(touch injected) ' \"");
+        std::fs::create_dir(&dir).unwrap();
+        let bin = fixture.executable("fake editor", "#!/bin/sh\n[ \"$#\" -eq 2 ] || exit 24\nprintf '%s\\n' \"$#\" \"$1\" \"$2\" > \"$2/received-argv\"\n");
+        launch_editor(&bin, &dir, std::time::Duration::from_secs(1))
+            .await
+            .unwrap();
+        assert_eq!(
+            std::fs::read_to_string(dir.join("received-argv")).unwrap(),
+            format!("2\n--\n{}\n", dir.display())
+        );
+        assert!(!fixture.0.join("injected").exists());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn acknowledged_dispatch_does_not_wait_for_inherited_stderr() {
+        let fixture = Fixture::new();
+        let bin = fixture.executable("detaching-editor", "#!/bin/sh\n/bin/sleep 0.6 &\nexit 0\n");
+        let result = tokio::time::timeout(
+            std::time::Duration::from_millis(400),
+            launch_editor(&bin, &fixture.0, std::time::Duration::from_secs(1)),
+        )
+        .await;
+        assert!(
+            result.is_ok(),
+            "acknowledgment must not wait for a detached application's pipe"
+        );
+        result.unwrap().unwrap();
+    }
+
+    #[test]
+    fn discovers_all_supported_bundles_in_system_and_user_roots() {
+        let fixture = Fixture::new();
+        let roots = [
+            fixture.0.join("system/Applications"),
+            fixture.0.join("home/Applications"),
+        ];
+        let mut expected = Vec::new();
+        for (bundle, bin) in [
+            ("Cursor.app", "cursor"),
+            ("Visual Studio Code.app", "code"),
+            ("Visual Studio Code - Insiders.app", "code"),
+        ] {
+            for prefix in ["system", "home"] {
+                expected.push(fixture.executable(
+                    &format!("{prefix}/Applications/{bundle}/Contents/Resources/app/bin/{bin}"),
+                    "#!/bin/sh\nexit 0\n",
+                ));
+            }
+        }
+        assert_eq!(discover_editors(false, &roots, |_| None), expected);
+    }
+
+    #[tokio::test]
+    async fn directory_validation_and_discovery_do_not_block_async_executor() {
+        let fixture = Fixture::new();
+        let runtime_thread = std::thread::current().id();
+        let (release, wait) = std::sync::mpsc::channel();
+        let operation = open_in_editor_with(
+            fixture.0.to_string_lossy().into_owned(),
+            move || {
+                assert_ne!(std::thread::current().id(), runtime_thread);
+                wait.recv_timeout(std::time::Duration::from_secs(2))
+                    .unwrap();
+                vec!["fake-editor".into()]
+            },
+            |_, _| std::future::ready(Ok(())),
+        );
+        let heartbeat = async {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            release.send(()).unwrap();
+        };
+        let (result, _) = tokio::join!(operation, heartbeat);
+        result.unwrap();
+    }
+
+    #[tokio::test]
+    async fn missing_directory_is_rejected_without_discovery_or_launch() {
+        let fixture = Fixture::new();
+        let result = open_in_editor_with(
+            fixture.0.join("missing").to_string_lossy().into_owned(),
+            || panic!("invalid directory must not discover editors"),
+            |_, _| async { panic!("invalid directory must not launch") },
+        )
+        .await;
+        assert!(result.unwrap_err().to_string().contains("no longer exists"));
+    }
+
+    #[tokio::test]
+    async fn dispatcher_spawn_failure_names_the_editor() {
+        let fixture = Fixture::new();
+        let bin = fixture.0.join("missing-editor");
+        let error = launch_editor(&bin, &fixture.0, std::time::Duration::from_secs(1))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("Could not launch"), "{error}");
+        assert!(error.contains("missing-editor"), "{error}");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn large_dispatcher_stderr_is_drained_but_diagnostics_are_bounded() {
+        let fixture = Fixture::new();
+        let bin = fixture.executable("noisy-editor", "#!/bin/sh\ni=0\nwhile [ \"$i\" -lt 20000 ]; do printf x >&2; i=$((i + 1)); done\nexit 25\n");
+        let error = launch_editor(&bin, &fixture.0, std::time::Duration::from_secs(2))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("25"), "{error}");
+        assert!(error.ends_with(&"x".repeat(8192)));
+        assert!(error.len() < 9000);
+    }
 
     #[test]
     fn non_http_urls_are_refused() {

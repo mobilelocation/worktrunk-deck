@@ -87,7 +87,9 @@ export function HelpModal({
                 Settings.
               </LegendRow>
               <LegendRow icon={<Pencil className="size-3.5" aria-hidden />} term="Open in editor">
-                Opens the worktree directory in your configured editor.
+                Opens the worktree directory in an available Cursor, VS Code, or VS Code
+                Insiders installation. Launch errors are shown here; use the separate
+                file-manager action if you want Finder or Explorer.
               </LegendRow>
               <LegendRow icon={<FolderCog className="size-3.5" aria-hidden />} term="Run externally">
                 Launches the dev command in your OS terminal instead of the integrated one.

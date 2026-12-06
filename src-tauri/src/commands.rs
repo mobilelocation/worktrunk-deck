@@ -174,8 +174,8 @@ pub fn merge_worktree_pty(
 /* ------------------------------------------------------------- open / launch */
 
 #[tauri::command]
-pub fn open_in_editor(path: String) -> DeckResult<()> {
-    external::open_in_editor(&path)
+pub async fn open_in_editor(path: String) -> DeckResult<()> {
+    external::open_in_editor(&path).await
 }
 
 #[tauri::command]

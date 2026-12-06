@@ -216,7 +216,11 @@ worktrunk-deck/
 - **`git-wt` (worktrunk)** — required, user-installed. Resolve via PATH; allow `gitWtPath`
   override (GUI launches have a minimal PATH — mitigate with override + a login-shell/registry
   probe). Missing binary → clear first-run/error state, not a crash (REQ-15).
-- **Editors:** try `cursor`, then `code`, then OS-open the folder.
+- **Editors:** detect Cursor, VS Code, or VS Code Insiders (`cursor`, `code`,
+  `code-insiders` CLI launchers). On macOS, also detect their app bundles under
+  `/Applications` and `~/Applications`, so CLI installation is not required. Dispatch
+  asynchronously with visible progress and bounded launch acknowledgment; report failures
+  rather than silently opening the file manager. File-manager opening is a separate action.
 - **External terminals:** Windows → Windows Terminal (`wt`) / PowerShell; macOS → Terminal /
   iTerm2 / Warp; Linux → `$TERMINAL` / common emulators. Best-effort with a safe default.
 - **`git`** — present transitively (worktrunk needs it); deck does not call it directly.

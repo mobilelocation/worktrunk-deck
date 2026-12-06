@@ -68,6 +68,8 @@ export function WorktreeActions({
   // App-level tracking survives filtering/remounting this card while removal is pending.
   const removalKey = JSON.stringify(["remove", worktree.repoPath, worktree.branch]);
   const busy = isRunning(removalKey);
+  const editorKey = JSON.stringify(["open-editor", worktree.repoPath, worktree.path]);
+  const editorBusy = isRunning(editorKey);
 
   const w = worktree;
 
@@ -133,6 +135,19 @@ export function WorktreeActions({
     }
   }
 
+  async function openEditor() {
+    if (isRunning(editorKey)) return;
+    setMenuOpen(false);
+    try {
+      await track(`Opening editor for ${w.branch}…`, () => ipc.openInEditor(w.path), editorKey);
+      toast.success(`Sent ${w.branch} to your editor`);
+    } catch (e) {
+      toast.error(`Could not open editor for ${w.branch}`, {
+        description: e instanceof Error ? e.message : String(e),
+      });
+    }
+  }
+
   return (
     <>
       <DropdownMenu open={menuOpen && !busy} onOpenChange={(open) => {
@@ -157,8 +172,8 @@ export function WorktreeActions({
               <Play /> Run dev
             </DropdownMenuItem>
           )}
-          <DropdownMenuItem onSelect={() => void ipc.openInEditor(w.path)}>
-            <FolderOpen /> Open in editor
+          <DropdownMenuItem disabled={busy || editorBusy} onSelect={() => void openEditor()}>
+            <FolderOpen /> {editorBusy ? "Opening editor…" : "Open in editor"}
           </DropdownMenuItem>
           <DropdownMenuItem onSelect={() => void ipc.openInFileManager(w.path)}>
             <FolderSymlink /> {fileManagerLabel(platform)}
