@@ -10,6 +10,8 @@
   --foreground: oklch(0.21 0.006 285.9);
   --card: oklch(1 0 0);
   --card-foreground: oklch(0.21 0.006 285.9);
+  /* Repository bands stay dark in both themes; their ink must not follow dark primary ink. */
+  --repo-header-foreground: oklch(1 0 0);
   --popover: oklch(1 0 0);
   --popover-foreground: oklch(0.21 0.006 285.9);
   --primary: oklch(0.55 0.18 260);

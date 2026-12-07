@@ -51,3 +51,16 @@ export function repoAccentBorder(repoPath: string): CSSProperties {
   const hue = repoHue(repoPath);
   return { borderLeftColor: `oklch(0.6 0.14 ${hue} / 0.55)` };
 }
+
+/** Opaque, dark header band: white header ink remains readable across the hue wheel. */
+export function repoHeaderStyle(repoPath: string): CSSProperties {
+  return {
+    backgroundColor: `oklch(0.45 0.12 ${repoHue(repoPath)})`,
+    color: "var(--repo-header-foreground)",
+  };
+}
+
+/** Complete outline keeps adjacent groups distinct even when their hues collide. */
+export function repoFrameStyle(repoPath: string): CSSProperties {
+  return { borderColor: `oklch(0.55 0.14 ${repoHue(repoPath)})` };
+}

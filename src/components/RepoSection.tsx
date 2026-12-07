@@ -8,7 +8,7 @@ import { toast } from "sonner";
 
 import { Button } from "@/components/ui/button";
 import { WorktreeCard } from "@/components/WorktreeCard";
-import { repoAccentBorder, repoTintStyle } from "@/lib/repoColor";
+import { repoFrameStyle, repoHeaderStyle } from "@/lib/repoColor";
 import { diagnoseRepoError } from "@/lib/repoError";
 import type { RepoResult, Worktree } from "@/lib/types";
 import { cn } from "@/lib/utils";
@@ -35,39 +35,44 @@ export function RepoSection({
   onHideRepo?: (repoPath: string) => void;
 }) {
   return (
-    // A deterministic per-repo tint (and accent bar) so repos are separable at a glance when
-    // twenty of them scroll past. Kept very low chroma so text contrast is untouched (NFR-7).
+    // Stable repository color identifies the group; a complete outline separates hue collisions.
     <section
       className={cn(
-        "space-y-1.5 rounded-lg border-l-2 py-1 pl-2 transition-shadow",
+        "overflow-hidden rounded-xl border-2 bg-card shadow-sm transition-shadow",
         // Understated on purpose — this marks context, not a destructive selection. A ring
         // rather than a border change, so it does not fight the per-repo accent colour.
-        selected && "ring-primary/50 bg-primary/[0.04] ring-1",
+        selected && "ring-primary ring-2 ring-offset-2 ring-offset-background",
       )}
-      style={{ ...repoTintStyle(repo.repoPath), ...repoAccentBorder(repo.repoPath) }}
+      style={repoFrameStyle(repo.repoPath)}
       aria-current={selected ? "true" : undefined}
     >
-      <header className="flex items-baseline gap-2 px-1">
+      <header className="flex items-center gap-3 px-3 py-3" style={repoHeaderStyle(repo.repoPath)}>
         {/* The header is the click target rather than the whole section, so selecting a repo
             never competes with expanding one of its worktrees. */}
         <button
           type="button"
           onClick={() => onSelectRepo?.(repo.repoPath)}
           aria-pressed={selected}
-          className="flex min-w-0 flex-1 items-baseline gap-2 rounded text-left"
+          className="flex min-w-0 flex-1 items-center gap-2 rounded text-left focus-visible:outline-[var(--repo-header-foreground)]"
           title={selected ? "Current repository" : `Select ${repo.repo}`}
         >
-          <FolderGit2 className="text-muted-foreground size-3.5 self-center" aria-hidden />
-          <h2 className="font-mono text-[13px] font-semibold">{repo.repo}</h2>
-          <span
-            className="text-muted-foreground truncate font-mono text-[11px]"
-            title={repo.repoPath}
-          >
-            {repo.repoPath}
-          </span>
+          <FolderGit2 className="size-4 shrink-0" aria-hidden />
+          <div className="min-w-0 flex-1">
+            <h2 className="truncate font-mono text-[14px] font-bold" title={repo.repo}>{repo.repo}</h2>
+            <span
+              className="block truncate font-mono text-[11px] opacity-85"
+              title={repo.repoPath}
+            >
+              {repo.repoPath}
+            </span>
+          </div>
         </button>
+        <span className="shrink-0 text-[11px] font-semibold">
+          {repo.load === "unreadable" ? "Unavailable" : `${worktrees.length} ${worktrees.length === 1 ? "worktree" : "worktrees"}`}
+        </span>
       </header>
 
+      <div className="p-3">
       {repo.load === "unreadable" ? (
         <RepoError
           repo={repo}
@@ -88,6 +93,7 @@ export function RepoSection({
           ))}
         </div>
       )}
+      </div>
     </section>
   );
 }
