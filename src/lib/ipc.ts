@@ -14,6 +14,8 @@ import type {
   Commit,
   DeckConfig,
   DevPlan,
+  EditorCatalog,
+  EditorSelection,
   GitWtResolution,
   PtyExitEvent,
   PtyOutputEvent,
@@ -56,6 +58,20 @@ const DevCommandSchema = z.object({
   cwd: z.string().optional(),
 });
 
+const EditorIdSchema = z.enum(["cursor", "vscode", "vscode-insiders", "idea", "pycharm"]);
+const EditorSelectionSchema = z.discriminatedUnion("kind", [
+  z.object({ kind: z.literal("auto") }).strict(),
+  z.object({ kind: z.literal("builtin"), id: EditorIdSchema }).strict(),
+  z.object({ kind: z.literal("custom"), path: z.string().refine((p) => p.trim().length > 0, "Editor path is required") }).strict(),
+]);
+const EditorCatalogSchema = z.object({
+  editors: z.array(z.object({ id: EditorIdSchema, label: z.string(), available: z.boolean(), path: z.string().nullable() })),
+  autoEditorId: EditorIdSchema.nullable(),
+}).refine(
+  (catalog) => catalog.autoEditorId === null || catalog.editors.some((editor) => editor.id === catalog.autoEditorId && editor.available),
+  "Automatic editor must be available in the catalog",
+);
+
 const DeckConfigSchema = z.object({
   version: z.literal(1),
   repos: z.array(z.string()),
@@ -69,6 +85,8 @@ const DeckConfigSchema = z.object({
   crossRepoGrouping: z.boolean(),
   devByRepo: z.record(z.string(), DevCommandSchema).optional(),
   hiddenRepos: z.array(z.string()).optional(),
+  editor: EditorSelectionSchema.optional(),
+  editorByRepo: z.record(z.string(), EditorSelectionSchema).optional(),
 });
 
 const CommitSchema = z.object({
@@ -215,8 +233,16 @@ export function gitStatus(worktreePath: string): Promise<WorkingTreeStatus> {
   return call("git_status", WorkingTreeStatusSchema, { worktreePath });
 }
 
-export function openInEditor(path: string): Promise<void> {
-  return invoke("open_in_editor", { path });
+export function listEditors(): Promise<EditorCatalog> {
+  return call("list_editors", EditorCatalogSchema);
+}
+
+export function openInEditor(path: string, repoPath?: string, editor?: EditorSelection): Promise<void> {
+  return invoke("open_in_editor", {
+    path,
+    ...(repoPath === undefined ? {} : { repoPath }),
+    ...(editor === undefined ? {} : { editor }),
+  });
 }
 
 /** Opens a dev-server URL in the default browser; the backend restricts it to http(s). */

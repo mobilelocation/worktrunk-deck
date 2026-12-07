@@ -10,6 +10,24 @@ use tauri::{AppHandle, Manager};
 use crate::error::{DeckError, DeckResult};
 use crate::process::command;
 
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case")]
+pub enum EditorId {
+    Cursor,
+    Vscode,
+    VscodeInsiders,
+    Idea,
+    Pycharm,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(tag = "kind", rename_all = "lowercase")]
+pub enum EditorSelection {
+    Auto,
+    Builtin { id: EditorId },
+    Custom { path: String },
+}
+
 /// Minimum worktrunk version whose `list --format json` shape we are written against (spec Q3).
 pub const MIN_GITWT_VERSION: &str = "0.60.0";
 
@@ -45,6 +63,10 @@ pub struct DeckConfig {
     pub auto_refresh_ms: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub external_terminal: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub editor: Option<EditorSelection>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub editor_by_repo: Option<std::collections::HashMap<String, EditorSelection>>,
     /// Route "Open terminal" / "Run dev" to the OS terminal instead of the embedded one (REQ-8).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub prefer_external_terminal: Option<bool>,
@@ -85,6 +107,8 @@ impl Default for DeckConfig {
             git_wt_path: None,
             auto_refresh_ms: default_auto_refresh_ms(),
             external_terminal: None,
+            editor: None,
+            editor_by_repo: None,
             prefer_external_terminal: None,
             confirm_destructive: default_confirm_destructive(),
             theme: default_theme(),
@@ -97,6 +121,42 @@ impl Default for DeckConfig {
 }
 
 impl DeckConfig {
+    /// Read-only precedence: a one-time choice never updates persisted preferences.
+    pub fn editor_for(
+        &self,
+        repo_path: Option<&str>,
+        once: Option<&EditorSelection>,
+    ) -> DeckResult<EditorSelection> {
+        self.editor_for_on(repo_path, once, cfg!(windows))
+    }
+
+    fn editor_for_on(
+        &self,
+        repo_path: Option<&str>,
+        once: Option<&EditorSelection>,
+        windows: bool,
+    ) -> DeckResult<EditorSelection> {
+        if let Some(selection) = once {
+            return Ok(selection.clone());
+        }
+        if let (Some(repo), Some(preferences)) = (repo_path, self.editor_by_repo.as_ref()) {
+            let want = repo_key(repo, windows);
+            let mut matches = preferences
+                .iter()
+                .filter(|(key, _)| repo_key(key, windows) == want)
+                .map(|(_, selection)| selection);
+            if let Some(first) = matches.next() {
+                if matches.any(|selection| selection != first) {
+                    return Err(DeckError::Config(format!(
+                        "Conflicting editor preferences for {repo}. Change or clear its repository editor in Settings."
+                    )));
+                }
+                return Ok(first.clone());
+            }
+        }
+        Ok(self.editor.clone().unwrap_or(EditorSelection::Auto))
+    }
+
     /// Every repo the deck should list: the explicit list plus anything discovered under
     /// `scan_root`, de-duplicated and stably ordered (REQ-1).
     pub fn effective_repos(&self) -> Vec<PathBuf> {
@@ -186,9 +246,13 @@ pub fn resolve_dev_cwd(worktree_path: &str, cwd: Option<&str>) -> String {
 /// Case- and separator-insensitive path key. Windows paths arrive from worktrunk with `/`
 /// and from the OS with `\`; both must collapse to one identity.
 fn normalize_key(p: &Path) -> String {
-    let s = p.to_string_lossy().replace('\\', "/");
+    repo_key(&p.to_string_lossy(), cfg!(windows))
+}
+
+fn repo_key(path: &str, windows: bool) -> String {
+    let s = path.replace('\\', "/");
     let s = s.trim_end_matches('/').to_string();
-    if cfg!(windows) {
+    if windows {
         s.to_lowercase()
     } else {
         s
@@ -608,6 +672,126 @@ fn probe_version(path: &Path) -> DeckResult<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn editor_preferences_survive_version_one_roundtrip() {
+        let raw = serde_json::json!({"version":1,"repos":["C:/demo"],
+            "editor":{"kind":"builtin","id":"pycharm"},
+            "editorByRepo":{"C:/demo":{"kind":"auto"}}});
+        let cfg: DeckConfig = serde_json::from_value(raw.clone()).unwrap();
+        let saved = serde_json::to_value(cfg).unwrap();
+        assert_eq!(saved["editor"], raw["editor"]);
+        assert_eq!(saved["editorByRepo"], raw["editorByRepo"]);
+        assert_eq!(saved["version"], 1);
+    }
+
+    #[test]
+    fn conflicting_editor_aliases_fail_closed_without_changing_preferences() {
+        let cfg: DeckConfig = serde_json::from_value(serde_json::json!({
+            "editor":{"kind":"builtin","id":"vscode"},
+            "editorByRepo":{
+                "/repos/demo-app":{"kind":"builtin","id":"cursor"},
+                "/repos/demo-app/":{"kind":"builtin","id":"idea"}
+            }
+        }))
+        .unwrap();
+        let before = serde_json::to_value(&cfg).unwrap();
+        let error = cfg.editor_for(Some("/repos/demo-app"), None).unwrap_err();
+        assert!(error.to_string().contains("Conflicting editor preferences"));
+        let once = EditorSelection::Builtin {
+            id: EditorId::VscodeInsiders,
+        };
+        assert_eq!(
+            cfg.editor_for(Some("/repos/demo-app"), Some(&once))
+                .unwrap(),
+            once
+        );
+        assert_eq!(serde_json::to_value(&cfg).unwrap(), before);
+    }
+
+    #[test]
+    fn windows_editor_aliases_fold_case_only_on_windows_and_allow_identical_values() {
+        let mut cfg: DeckConfig = serde_json::from_value(serde_json::json!({
+            "editor":{"kind":"builtin","id":"vscode"},
+            "editorByRepo":{
+                "c:/repos/demo/":{"kind":"builtin","id":"cursor"},
+                "C:\\Repos\\Demo":{"kind":"builtin","id":"idea"}
+            }
+        }))
+        .unwrap();
+        assert!(cfg
+            .editor_for_on(Some("C:/REPOS/DEMO"), None, true)
+            .is_err());
+        assert_eq!(
+            cfg.editor_for_on(Some("C:/REPOS/DEMO"), None, false)
+                .unwrap(),
+            EditorSelection::Builtin {
+                id: EditorId::Vscode
+            }
+        );
+        cfg.editor_by_repo.as_mut().unwrap().insert(
+            "C:\\Repos\\Demo".into(),
+            EditorSelection::Builtin {
+                id: EditorId::Cursor,
+            },
+        );
+        assert_eq!(
+            cfg.editor_for_on(Some("C:/REPOS/DEMO"), None, true)
+                .unwrap(),
+            EditorSelection::Builtin {
+                id: EditorId::Cursor
+            }
+        );
+    }
+
+    #[test]
+    fn editor_selection_resolves_overrides_without_mutating_preferences() {
+        let cfg: DeckConfig = serde_json::from_value(serde_json::json!({
+            "editor":{"kind":"builtin","id":"vscode"},
+            "editorByRepo":{"C:/demo/":{"kind":"auto"}, "C:/other":{"kind":"builtin","id":"idea"}}
+        }))
+        .unwrap();
+        let before = serde_json::to_value(&cfg).unwrap();
+        assert_eq!(
+            cfg.editor_for(Some(r"C:\demo"), None).unwrap(),
+            EditorSelection::Auto
+        );
+        assert_eq!(
+            cfg.editor_for(Some("C:/other"), None).unwrap(),
+            EditorSelection::Builtin { id: EditorId::Idea }
+        );
+        assert_eq!(
+            cfg.editor_for(Some("missing"), None).unwrap(),
+            EditorSelection::Builtin {
+                id: EditorId::Vscode
+            }
+        );
+        assert_eq!(
+            cfg.editor_for(None, None).unwrap(),
+            EditorSelection::Builtin {
+                id: EditorId::Vscode
+            }
+        );
+        let once = EditorSelection::Custom {
+            path: "/literal/editor & path".into(),
+        };
+        assert_eq!(cfg.editor_for(Some("C:/other"), Some(&once)).unwrap(), once);
+        assert_eq!(
+            cfg.editor_for(None, Some(&EditorSelection::Auto)).unwrap(),
+            EditorSelection::Auto
+        );
+        assert_eq!(serde_json::to_value(&cfg).unwrap(), before);
+        let legacy: DeckConfig =
+            serde_json::from_str(r#"{"version":1,"repos":["demo"],"theme":"dark"}"#).unwrap();
+        assert_eq!(
+            legacy.editor_for(None, None).unwrap(),
+            EditorSelection::Auto
+        );
+        let saved = serde_json::to_value(legacy).unwrap();
+        assert!(saved.get("editor").is_none());
+        assert!(saved.get("editorByRepo").is_none());
+        assert_eq!(saved["theme"], "dark");
+    }
 
     #[test]
     fn effective_repos_dedupes_across_list_and_scan() {

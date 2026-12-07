@@ -9,10 +9,10 @@ import v2 from "../../test/fixtures/list.v2.json";
 import { BusyBar } from "./BusyBar";
 import { WorktreeActions } from "./WorktreeActions";
 
-const mocks = vi.hoisted(() => ({ remove: vi.fn(), openEditor: vi.fn(), success: vi.fn(), error: vi.fn(), confirm: true }));
-vi.mock("@/lib/ipc", () => ({ removeWorktree: mocks.remove, openInEditor: mocks.openEditor }));
+const mocks = vi.hoisted(() => ({ remove: vi.fn(), openEditor: vi.fn(), success: vi.fn(), error: vi.fn(), confirm: true, catalog: vi.fn(), save: vi.fn() }));
+vi.mock("@/lib/ipc", () => ({ removeWorktree: mocks.remove, openInEditor: mocks.openEditor, listEditors: mocks.catalog }));
 vi.mock("sonner", () => ({ toast: { success: mocks.success, error: mocks.error } }));
-vi.mock("@/hooks/useConfig", () => ({ useConfig: () => ({ config: { confirmDestructive: mocks.confirm } }) }));
+vi.mock("@/hooks/useConfig", () => ({ useConfig: () => ({ config: { confirmDestructive: mocks.confirm }, save: mocks.save }) }));
 vi.mock("@/hooks/useHostPlatform", () => ({ useHostPlatform: () => "macos", fileManagerLabel: () => "Finder" }));
 const worktree = toRepoResult({ repo: "demo-app", repoPath: "/repos/demo-app", load: "ok", worktrees: v2.items, listMetadata: v2 }).worktrees[1]!;
 const changed = vi.fn();
@@ -35,10 +35,68 @@ async function startRemove(user: ReturnType<typeof userEvent.setup>) {
   }
   await waitFor(() => expect(mocks.remove).toHaveBeenCalledTimes(1));
 }
-beforeEach(() => { vi.resetAllMocks(); mocks.confirm = true; });
+beforeEach(() => { vi.resetAllMocks(); mocks.confirm = true; mocks.catalog.mockResolvedValue({ editors: [{ id: "cursor", label: "Cursor", available: true, path: "/apps/cursor" }, { id: "idea", label: "IntelliJ IDEA", available: false, path: null }], autoEditorId: "cursor" }); });
 afterEach(cleanup);
 
 describe("open in editor feedback", () => {
+  it("shares the pending lock between Open with and default launch, releasing it on native failure", async () => {
+    let reject!: (error: string) => void;
+    mocks.openEditor.mockReturnValueOnce(new Promise<void>((_, no) => { reject = no; })).mockResolvedValueOnce(undefined);
+    const view = render(tree());
+    const user = userEvent.setup();
+    const openMenu = () => fireEvent.keyDown(screen.getByRole("button", { name: `Actions for ${worktree.branch}` }), { key: "Enter" });
+    openMenu();
+    await user.click(await screen.findByRole("menuitem", { name: "Open with…" }));
+    await user.click(await screen.findByRole("button", { name: "Open" }));
+    await waitFor(() => expect(mocks.openEditor).toHaveBeenCalledTimes(1));
+    view.rerender(tree(false));
+    view.rerender(tree());
+    openMenu();
+    const defaultItem = await screen.findByRole("menuitem", { name: "Opening editor…" });
+    const oneTimeItem = screen.getByRole("menuitem", { name: "Open with…" });
+    expect(defaultItem.hasAttribute("data-disabled")).toBe(true);
+    expect(oneTimeItem.hasAttribute("data-disabled")).toBe(true);
+    await user.click(defaultItem);
+    await user.click(oneTimeItem);
+    expect(mocks.openEditor).toHaveBeenCalledTimes(1);
+    await act(async () => reject("Custom editor unavailable"));
+    expect(mocks.error).toHaveBeenCalledWith(`Could not open editor for ${worktree.branch}`, { description: "Custom editor unavailable" });
+    await user.click(screen.getByRole("menuitem", { name: "Open in editor" }));
+    await waitFor(() => expect(mocks.openEditor).toHaveBeenLastCalledWith(worktree.path, worktree.repoPath));
+    expect(mocks.save).not.toHaveBeenCalled();
+    expect(changed).not.toHaveBeenCalled();
+  });
+  it("requires confirmation of a one-time custom path without saving it", async () => {
+    render(tree());
+    const user = userEvent.setup();
+    fireEvent.keyDown(screen.getByRole("button", { name: `Actions for ${worktree.branch}` }), { key: "Enter" });
+    await user.click(await screen.findByRole("menuitem", { name: "Open with…" }));
+    const picker = await screen.findByRole("combobox", { name: "One-time editor" });
+    await waitFor(() => expect((picker as HTMLSelectElement).disabled).toBe(false));
+    fireEvent.change(picker, { target: { value: "custom" } });
+    expect((screen.getByRole("button", { name: "Open" }) as HTMLButtonElement).disabled).toBe(true);
+    fireEvent.change(screen.getByRole("textbox", { name: "One-time editor path" }), { target: { value: "/Applications/Other Editor.app" } });
+    expect(mocks.openEditor).not.toHaveBeenCalled();
+    await user.click(screen.getByRole("button", { name: "Open" }));
+    await waitFor(() => expect(mocks.openEditor).toHaveBeenCalledWith(worktree.path, worktree.repoPath, { kind: "custom", path: "/Applications/Other Editor.app" }));
+    expect(mocks.save).not.toHaveBeenCalled();
+  });
+  it("opens once with an available builtin without saving preferences", async () => {
+    render(tree());
+    expect(mocks.catalog).not.toHaveBeenCalled();
+    const user = userEvent.setup();
+    fireEvent.keyDown(screen.getByRole("button", { name: `Actions for ${worktree.branch}` }), { key: "Enter" });
+    await user.click(await screen.findByRole("menuitem", { name: "Open with…" }));
+    const picker = await screen.findByRole("combobox", { name: "One-time editor" });
+    await waitFor(() => expect((picker as HTMLSelectElement).disabled).toBe(false));
+    expect(screen.queryByRole("option", { name: "IntelliJ IDEA" })).toBeNull();
+    fireEvent.change(picker, { target: { value: "cursor" } });
+    expect(mocks.openEditor).not.toHaveBeenCalled();
+    await user.click(screen.getByRole("button", { name: "Open" }));
+    await waitFor(() => expect(mocks.openEditor).toHaveBeenCalledWith(worktree.path, worktree.repoPath, { kind: "builtin", id: "cursor" }));
+    expect(mocks.save).not.toHaveBeenCalled();
+    expect(changed).not.toHaveBeenCalled();
+  });
   it("shows the launch error instead of silently discarding it", async () => {
     const failure = Promise.reject(new Error("Editor launcher failed"));
     // Avoid an unhandled test-runner rejection; the UI still has to report the failure.
@@ -49,7 +107,7 @@ describe("open in editor feedback", () => {
     fireEvent.keyDown(screen.getByRole("button", { name: `Actions for ${worktree.branch}` }), { key: "Enter" });
     await user.click(await screen.findByRole("menuitem", { name: "Open in editor" }));
     await waitFor(() => expect(mocks.error).toHaveBeenCalledWith(`Could not open editor for ${worktree.branch}`, { description: "Editor launcher failed" }));
-    expect(mocks.openEditor).toHaveBeenCalledWith(worktree.path);
+    expect(mocks.openEditor).toHaveBeenCalledWith(worktree.path, worktree.repoPath);
     expect(mocks.success).not.toHaveBeenCalled();
     expect(changed).not.toHaveBeenCalled();
   });

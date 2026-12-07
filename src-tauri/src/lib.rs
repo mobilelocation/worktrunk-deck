@@ -1,5 +1,6 @@
 mod commands;
 mod config;
+mod editors;
 mod error;
 mod external;
 mod git;
@@ -44,6 +45,7 @@ pub fn run() {
             commands::list_commits,
             commands::git_status,
             commands::open_in_editor,
+            commands::list_editors,
             commands::open_url,
             commands::open_in_file_manager,
             commands::run_external,

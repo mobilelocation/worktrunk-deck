@@ -87,9 +87,14 @@ export function HelpModal({
                 Settings.
               </LegendRow>
               <LegendRow icon={<Pencil className="size-3.5" aria-hidden />} term="Open in editor">
-                Opens the worktree directory in an available Cursor, VS Code, or VS Code
-                Insiders installation. Launch errors are shown here; use the separate
-                file-manager action if you want Finder or Explorer.
+                Uses your repository editor preference, then your default editor from
+                Settings, then automatic detection. Supports Cursor, VS Code, VS Code
+                Insiders, IntelliJ IDEA, PyCharm, and a custom application or executable.
+                An unavailable explicit choice is an error, not a silent switch.
+              </LegendRow>
+              <LegendRow icon={<Pencil className="size-3.5" aria-hidden />} term="Open with…">
+                Chooses another editor for this launch only, without changing your saved
+                preferences. File-manager opening remains a separate action.
               </LegendRow>
               <LegendRow icon={<FolderCog className="size-3.5" aria-hidden />} term="Run externally">
                 Launches the dev command in your OS terminal instead of the integrated one.

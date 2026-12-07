@@ -130,6 +130,11 @@ export interface DeckSnapshot {           // one poll cycle, all repos
 Stored via Tauri's app-config dir (`$APPCONFIG/worktrunk-deck/config.json`), cross-platform.
 
 ```ts
+export type EditorSelection =
+  | { kind: "auto" }
+  | { kind: "builtin"; id: "cursor" | "vscode" | "vscode-insiders" | "idea" | "pycharm" }
+  | { kind: "custom"; path: string };
+
 export interface DeckConfig {
   version: 1;
   repos: string[];               // explicit repo root paths
@@ -141,6 +146,8 @@ export interface DeckConfig {
   theme: "system" | "light" | "dark";
   crossRepoGrouping: boolean;    // default false (REQ-4)
   devCommandByRepo?: Record<string, string[]>; // optional per-repo dev command for terminal "Run"
+  editor?: EditorSelection;      // user-local default; absent preserves Auto
+  editorByRepo?: Record<string, EditorSelection>; // local overrides; absent entry inherits
 }
 ```
 
@@ -151,7 +158,8 @@ list_worktrees(full: bool) -> DeckSnapshot            // fans out git-wt per rep
 create_worktree(repoPath, branch) -> stream(cli-log)  // git-wt switch --create
 merge_worktree(repoPath, branch) -> stream(cli-log)   // git-wt merge
 remove_worktree(repoPath, branch, force) -> CliResult // git-wt remove
-open_in_editor(path) -> ()                             // opener/editor
+list_editors() -> EditorCatalog                     // known editors + resolved Auto ID
+open_in_editor(path, repoPath?, editor?) -> ()        // saved preference or one-time override
 open_url(url) -> ()                                    // opener, restricted to localhost/http(s)
 run_external(repoPath, worktreePath) -> ()             // launch dev cmd in OS terminal
 
@@ -216,11 +224,18 @@ worktrunk-deck/
 - **`git-wt` (worktrunk)** — required, user-installed. Resolve via PATH; allow `gitWtPath`
   override (GUI launches have a minimal PATH — mitigate with override + a login-shell/registry
   probe). Missing binary → clear first-run/error state, not a crash (REQ-15).
-- **Editors:** detect Cursor, VS Code, or VS Code Insiders (`cursor`, `code`,
-  `code-insiders` CLI launchers). On macOS, also detect their app bundles under
-  `/Applications` and `~/Applications`, so CLI installation is not required. Dispatch
-  asynchronously with visible progress and bounded launch acknowledgment; report failures
-  rather than silently opening the file manager. File-manager opening is a separate action.
+- **Editors:** user-local optional `editor` default and `editorByRepo` preferences, both
+  backward-compatible with version-1 configs. Selection order: one-time `Open with…`
+  override → normalized repository preference → user default → Auto. A missing repository
+  entry inherits; an explicit Auto preference requests detection. Support Cursor, VS Code,
+  VS Code Insiders, IntelliJ IDEA, PyCharm, and an absolute custom executable/macOS `.app`.
+  Discover supported PATH/Toolbox launchers and common macOS bundles; list unavailable
+  saved choices without silently substituting another editor. Settings saves preferences;
+  one-time opening never writes them. Auto exposes its resolved editor.
+  Dispatch asynchronously with separate literal argv and visible progress/errors. Bound
+  short-lived launcher acknowledgment, but do not wait for or kill a long-lived IDE process
+  merely because its window remains open. Success acknowledges dispatch, not completed
+  project loading. File-manager opening is a separate action; OS defaults are unchanged.
 - **External terminals:** Windows → Windows Terminal (`wt`) / PowerShell; macOS → Terminal /
   iTerm2 / Warp; Linux → `$TERMINAL` / common emulators. Best-effort with a safe default.
 - **`git`** — present transitively (worktrunk needs it); deck does not call it directly.

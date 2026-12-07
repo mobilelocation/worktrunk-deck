@@ -2,8 +2,8 @@
 //!
 //! Some people want their own terminal — their profile, their font, their tmux. Which terminals
 //! exist and how each is launched lives in [`crate::terminals`]; what remains here is the
-//! editor, file-manager and URL openers. Editor discovery is limited to Cursor and VS Code
-//! (including Insiders); file-manager and URL launching belongs to the opener plugin.
+//! bounded editor dispatcher acknowledgment, file-manager and URL openers. Editor selection
+//! and discovery live in `editors.rs`; file-manager and URL launching belongs to the opener plugin.
 
 use std::path::Path;
 
@@ -42,18 +42,8 @@ pub fn join_command(argv: &[String]) -> String {
         .join(" ")
 }
 
-/// Opens a folder in Cursor or VS Code. Discovery runs off the UI thread.
-pub async fn open_in_editor(path: &str) -> DeckResult<()> {
-    open_in_editor_with(
-        path.to_owned(),
-        editor_candidates,
-        |editor, path| async move {
-            launch_editor(&editor, &path, std::time::Duration::from_secs(10)).await
-        },
-    )
-    .await
-}
-
+// Keep legacy seam tests as guards for the original code-family dispatch behavior.
+#[cfg(test)]
 async fn open_in_editor_with<F, Fut>(
     path: String,
     discover: impl FnOnce() -> Vec<std::path::PathBuf> + Send + 'static,
@@ -81,11 +71,19 @@ where
     Err(DeckError::Io("No supported editor could be launched. Install Cursor or VS Code, or use Open in file manager.".into()))
 }
 
+#[cfg(test)]
 async fn launch_editor(editor: &Path, path: &Path, timeout: std::time::Duration) -> DeckResult<()> {
+    launch_dispatcher(editor, &["--".into(), path.as_os_str().into()], timeout).await
+}
+
+pub(crate) async fn launch_dispatcher(
+    editor: &Path,
+    args: &[std::ffi::OsString],
+    timeout: std::time::Duration,
+) -> DeckResult<()> {
     use tokio::io::AsyncReadExt;
     let mut child = crate::process::async_command(editor)
-        .arg("--")
-        .arg(path)
+        .args(args)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::piped())
@@ -165,19 +163,7 @@ async fn launch_editor(editor: &Path, path: &Path, timeout: std::time::Duration)
     )))
 }
 
-fn editor_candidates() -> Vec<std::path::PathBuf> {
-    #[cfg_attr(not(target_os = "macos"), allow(unused_mut))]
-    let mut roots = Vec::new();
-    #[cfg(target_os = "macos")]
-    {
-        roots.push("/Applications".into());
-        if let Some(home) = std::env::var_os("HOME") {
-            roots.push(std::path::PathBuf::from(home).join("Applications"));
-        }
-    }
-    discover_editors(cfg!(windows), &roots, crate::process::which)
-}
-
+#[cfg(test)]
 fn discover_editors(
     windows: bool,
     application_roots: &[std::path::PathBuf],
@@ -212,6 +198,7 @@ fn discover_editors(
     candidates
 }
 
+#[cfg(test)]
 fn is_editor_executable(path: &Path) -> bool {
     let Ok(metadata) = path.metadata() else {
         return false;

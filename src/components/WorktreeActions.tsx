@@ -18,7 +18,7 @@ import {
   Terminal as TerminalIcon,
   Trash2,
 } from "lucide-react";
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { toast } from "sonner";
 
 import {
@@ -31,6 +31,8 @@ import {
   AlertDialogTitle,
 } from "@/components/ui/alert-dialog";
 import { Button } from "@/components/ui/button";
+import { EditorPicker, invalidEditorPath } from "@/components/EditorPicker";
+import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogTitle } from "@/components/ui/dialog";
 import {
   DropdownMenu,
   DropdownMenuContent,
@@ -42,7 +44,7 @@ import { useConfig } from "@/hooks/useConfig";
 import { useBusy } from "@/hooks/useBusy";
 import { fileManagerLabel, useHostPlatform } from "@/hooks/useHostPlatform";
 import * as ipc from "@/lib/ipc";
-import type { Worktree } from "@/lib/types";
+import type { EditorCatalog, EditorSelection, Worktree } from "@/lib/types";
 
 export function WorktreeActions({
   worktree,
@@ -61,6 +63,17 @@ export function WorktreeActions({
   const { config } = useConfig();
   const platform = useHostPlatform();
   const [menuOpen, setMenuOpen] = useState(false);
+  const [openWith, setOpenWith] = useState(false);
+  const [oneTimeEditor, setOneTimeEditor] = useState<EditorSelection | undefined>({ kind: "auto" });
+  const [editorCatalog, setEditorCatalog] = useState<EditorCatalog | null>(null);
+  useEffect(() => {
+    if (!openWith) return;
+    let alive = true;
+    setEditorCatalog(null);
+    ipc.listEditors().then((catalog) => { if (alive) setEditorCatalog(catalog); })
+      .catch(() => { if (alive) setEditorCatalog({ editors: [], autoEditorId: null }); });
+    return () => { alive = false; };
+  }, [openWith]);
   const [confirmKind, setConfirmKind] = useState<"merge" | "remove" | null>(null);
   // Populated once worktrunk has refused a plain remove; drives the force-escalation dialog.
   const [removeRefusal, setRemoveRefusal] = useState<string | null>(null);
@@ -135,11 +148,12 @@ export function WorktreeActions({
     }
   }
 
-  async function openEditor() {
+  async function openEditor(editor?: EditorSelection) {
     if (isRunning(editorKey)) return;
     setMenuOpen(false);
+    setOpenWith(false);
     try {
-      await track(`Opening editor for ${w.branch}…`, () => ipc.openInEditor(w.path), editorKey);
+      await track(`Opening editor for ${w.branch}…`, () => editor ? ipc.openInEditor(w.path, w.repoPath, editor) : ipc.openInEditor(w.path, w.repoPath), editorKey);
       toast.success(`Sent ${w.branch} to your editor`);
     } catch (e) {
       toast.error(`Could not open editor for ${w.branch}`, {
@@ -175,6 +189,12 @@ export function WorktreeActions({
           <DropdownMenuItem disabled={busy || editorBusy} onSelect={() => void openEditor()}>
             <FolderOpen /> {editorBusy ? "Opening editor…" : "Open in editor"}
           </DropdownMenuItem>
+          <DropdownMenuItem disabled={busy || editorBusy} onSelect={() => {
+            setOneTimeEditor({ kind: "auto" });
+            setOpenWith(true);
+          }}>
+            <FolderOpen /> Open with…
+          </DropdownMenuItem>
           <DropdownMenuItem onSelect={() => void ipc.openInFileManager(w.path)}>
             <FolderSymlink /> {fileManagerLabel(platform)}
           </DropdownMenuItem>
@@ -200,6 +220,18 @@ export function WorktreeActions({
         </DropdownMenuContent>
       </DropdownMenu>
       {busy && <span role="status" aria-live="polite" className="text-muted-foreground text-[11px]">Removing…</span>}
+
+      <Dialog open={openWith} onOpenChange={setOpenWith}>
+        <DialogContent>
+          <DialogTitle>Open {w.branch} with…</DialogTitle>
+          <DialogDescription>Choose an editor for this launch only. Saved preferences will not change.</DialogDescription>
+          <EditorPicker label="One-time editor" catalog={editorCatalog} value={oneTimeEditor} onChange={setOneTimeEditor} />
+          <DialogFooter>
+            <Button variant="outline" onClick={() => setOpenWith(false)}>Cancel</Button>
+            <Button disabled={editorBusy || busy || editorCatalog === null || invalidEditorPath(oneTimeEditor)} onClick={() => void openEditor(oneTimeEditor)}>Open</Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
 
       <AlertDialog open={confirmKind === "merge"} onOpenChange={(o) => !o && setConfirmKind(null)}>
         <AlertDialogContent>

@@ -174,8 +174,25 @@ pub fn merge_worktree_pty(
 /* ------------------------------------------------------------- open / launch */
 
 #[tauri::command]
-pub async fn open_in_editor(path: String) -> DeckResult<()> {
-    external::open_in_editor(&path).await
+pub async fn open_in_editor(
+    app: AppHandle,
+    path: String,
+    repo_path: Option<String>,
+    editor: Option<config::EditorSelection>,
+) -> DeckResult<()> {
+    let selection = tokio::task::spawn_blocking(move || {
+        config::load(&app)?.editor_for(repo_path.as_deref(), editor.as_ref())
+    })
+    .await
+    .map_err(|e| {
+        crate::error::DeckError::Io(format!("editor configuration lookup failed: {e}"))
+    })??;
+    crate::editors::open(path, selection).await
+}
+
+#[tauri::command]
+pub async fn list_editors() -> DeckResult<crate::editors::EditorList> {
+    crate::editors::list().await
 }
 
 #[tauri::command]

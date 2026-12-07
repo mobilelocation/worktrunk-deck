@@ -74,6 +74,24 @@ export interface DeckSnapshot {
 
 export type Theme = "system" | "light" | "dark";
 
+export type EditorId = "cursor" | "vscode" | "vscode-insiders" | "idea" | "pycharm";
+export type EditorSelection =
+  | { kind: "auto" }
+  | { kind: "builtin"; id: EditorId }
+  | { kind: "custom"; path: string };
+
+export interface EditorChoice {
+  id: EditorId;
+  label: string;
+  available: boolean;
+  path: string | null;
+}
+
+export interface EditorCatalog {
+  editors: EditorChoice[];
+  autoEditorId: EditorId | null;
+}
+
 export interface DeckConfig {
   version: 1;
   /** Explicit repo root paths. */
@@ -112,6 +130,10 @@ export interface DeckConfig {
    * the repo list so hiding is reversible without losing configuration.
    */
   hiddenRepos?: string[];
+  /** User-local default; absent preserves automatic detection for older configs. */
+  editor?: EditorSelection;
+  /** User-local repository preferences. Missing entries inherit the global default. */
+  editorByRepo?: Record<string, EditorSelection>;
 }
 
 /** One terminal the backend knows how to launch, and whether this machine has it. */

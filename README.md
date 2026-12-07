@@ -109,6 +109,37 @@ Configuration lives in your OS app-config directory
 (`%APPDATA%\dev.worktrunk.deck\` on Windows, `~/Library/Application Support/dev.worktrunk.deck/`
 on macOS, `~/.config/dev.worktrunk.deck/` on Linux). The UI writes it for you.
 
+### Choosing an editor
+
+In **Settings**, choose a default editor: Cursor, VS Code, VS Code Insiders, IntelliJ IDEA,
+PyCharm, or a custom application/executable. **Auto** preserves automatic detection and shows
+which editor it resolves to. On macOS, supported apps can be detected without installing a
+command-line launcher.
+
+You can also set a local editor preference for a repository in Settings. All of its worktrees
+inherit that choice; **Use default** removes the override. Preferences belong to your Deck
+configuration, not the repository, so different people can use different IDEs for the same
+project. No editor is selected based on project language, and OS defaults are not changed.
+
+Repository editor preferences treat separator/trailing-slash variants as one identity, with
+case folding on Windows only. If conflicting choices exist for equivalent paths, Deck reports
+an error; change or clear that repository preference in Settings and save to resolve it.
+
+The worktree action **Open in editor** resolves:
+
+```text
+Repository preference → User default → Auto-detect
+```
+
+Use **Open with…** to choose a different editor for one launch without saving a preference.
+Unavailable saved choices remain visible and produce an error rather than silently switching
+to another editor or the file manager.
+
+For a custom editor, supply an **absolute executable path**, or a macOS `.app` bundle path.
+This is a file/application selector, not a shell command field: do not enter additional flags.
+The worktree folder is supplied separately. Launch feedback acknowledges dispatch, not that
+the IDE has finished loading the project; Deck never waits for you to close the IDE.
+
 ### Making the port column work
 
 The **port** column and its live/idle dot come straight from worktrunk, which only assigns a
