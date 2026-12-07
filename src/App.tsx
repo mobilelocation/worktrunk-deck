@@ -55,7 +55,10 @@ function Deck() {
   const configured = config.repos.length > 0 || !!config.scanRoot;
   const ready = loaded && configured && gitWt?.ok === true;
 
-  const { snapshot, isStale, isLoading, refresh, worktreeRemoved } = useWorktrees(config.autoRefreshMs, ready);
+  // Saving a repository list does not change readiness or the polling interval.
+  // Watch its value, not the whole config: editor/theme saves must not start a global scan.
+  const repositoryKey = JSON.stringify(config.repos);
+  const { snapshot, isStale, isLoading, refresh, worktreeRemoved } = useWorktrees(config.autoRefreshMs, ready, repositoryKey);
 
   const [filter, setFilter] = useState("");
   const [runningOnly, setRunningOnly] = useState(false);

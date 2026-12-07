@@ -46,7 +46,7 @@ export interface UseWorktrees {
   worktreeRemoved: (w: RemovedWorktree) => Promise<void>;
 }
 
-export function useWorktrees(autoRefreshMs: number, enabled = true): UseWorktrees {
+export function useWorktrees(autoRefreshMs: number, enabled = true, repositoryKey = ""): UseWorktrees {
   const [snapshot, setSnapshot] = useState<DeckSnapshot | null>(null);
   const [isStale, setIsStale] = useState(false);
   const [isLoading, setIsLoading] = useState(true);
@@ -124,8 +124,8 @@ export function useWorktrees(autoRefreshMs: number, enabled = true): UseWorktree
     return refresh();
   }, [refresh]);
 
-  // Initial load + interval. `enabled` is false while the first-run gate is up, so we do not
-  // hammer a backend we already know has no repos configured.
+  // Initial load, saved repository-list changes, and interval. `enabled` is false
+  // while the first-run gate is up, so we do not hammer an unconfigured backend.
   useEffect(() => {
     if (!enabled) {
       setIsLoading(false);
@@ -153,7 +153,7 @@ export function useWorktrees(autoRefreshMs: number, enabled = true): UseWorktree
 
     timer = window.setInterval(tick, autoRefreshMs);
     return () => window.clearInterval(timer);
-  }, [autoRefreshMs, enabled, refresh]);
+  }, [autoRefreshMs, enabled, repositoryKey, refresh]);
 
   // Refresh on focus regardless of the interval setting (REQ-11), including when auto-refresh
   // is switched off entirely.
